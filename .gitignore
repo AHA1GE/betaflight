@@ -57,8 +57,8 @@ ubuntu*.log
 eeprom.bin
 
 # config used for building targets
-# changed to submodule
-#/src/config
+# this fork clones CONFIGS_REPO_URL here (see mk/config.mk); it is not a submodule
+/src/config
 
 # Ignore AI Agent files for now in favour of
 # contributors being able to roll their own

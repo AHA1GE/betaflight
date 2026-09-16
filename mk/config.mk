@@ -1,7 +1,5 @@
 
-CONFIGS_REPO_URL ?= https://github.com/betaflight/config
-# handle only this directory as config submodule
-CONFIGS_SUBMODULE_DIR := src/config
+CONFIGS_REPO_URL ?= https://github.com/AHA1GE/config
 # Configs live either flat (configs/<BOARD>/config.h) or grouped by manufacturer
 # (configs/<MANUFACTURER_ID>/<BOARD>/config.h). Both are accepted; the leaf
 # directory name is always the board name. The two globs never overlap because a
@@ -101,17 +99,14 @@ endif #config
 
 .PHONY: configs
 configs:
-ifeq ($(shell realpath "$(CONFIG_DIR)"),$(shell realpath "$(CONFIGS_SUBMODULE_DIR)"))
-	@echo "Updating config submodule: $(CONFIGS_SUBMODULE_DIR)"
-	$(V1) git submodule update --init -- "$(CONFIGS_SUBMODULE_DIR)" || { echo "Config submodule update failed. Please check your git configuration."; exit 1; }
-	@echo "Submodule update succeeded."
-else
+# This fork builds from CONFIGS_REPO_URL (AHA1GE/config), never the upstream
+# config submodule - the submodule pins a betaflight/config commit that does not
+# exist in the fork, and it bypasses CONFIGS_REPO_URL entirely.
 ifeq ($(wildcard $(CONFIG_DIR)),)
 	@echo "Hydrating clone for configs: $(CONFIG_DIR)"
 	$(V1) git clone --depth=1 $(CONFIGS_REPO_URL) "$(CONFIG_DIR)"
 else
 	$(V1) git -C "$(CONFIG_DIR)" pull --ff-only origin
-endif
 endif
 
 $(BASE_CONFIGS):
