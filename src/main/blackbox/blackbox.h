@@ -59,13 +59,22 @@ typedef enum FlightLogEvent {
     FLIGHT_LOG_EVENT_LOG_END = 255
 } FlightLogEvent;
 
+// Highest selectable blackbox_sample_rate; matches the last entry of
+// lookupTableBlackboxSampleRate ("1/16") in cli/settings.c
+#define BLACKBOX_SAMPLE_RATE_MAX 4
+
 typedef struct blackboxConfig_s {
     uint32_t fields_disabled_mask;
     uint8_t sample_rate; // sample rate
     uint8_t device;
     uint8_t mode;
     uint8_t high_resolution;
+    int8_t blackbox_uart;  // serialPortIdentifier_e; SERIAL_PORT_NONE = unassigned
+    uint8_t blackbox_baud; // baudRate_e index for blackbox_uart
+    uint32_t log_number_start; // SD card logs are numbered from here, or from the highest log on the card + 1 if that is higher
 } blackboxConfig_t;
+
+#define BLACKBOX_LOG_NUMBER_MAX 99999   // SD card log files are named LOG00001.BFL to LOG99999.BFL
 
 PG_DECLARE(blackboxConfig_t, blackboxConfig);
 
@@ -82,14 +91,3 @@ uint8_t blackboxCalculateSampleRate(uint16_t pRatio);
 void blackboxValidateConfig(void);
 void blackboxFinish(void);
 bool blackboxMayEditConfig(void);
-#ifdef UNIT_TEST
-STATIC_UNIT_TESTED void blackboxLogIteration(timeUs_t currentTimeUs);
-STATIC_UNIT_TESTED bool blackboxShouldLogPFrame(void);
-STATIC_UNIT_TESTED bool blackboxShouldLogIFrame(void);
-STATIC_UNIT_TESTED bool blackboxShouldLogGpsHomeFrame(void);
-STATIC_UNIT_TESTED bool writeSlowFrameIfNeeded(void);
-// Called once every FC loop in order to keep track of how many FC loop iterations have passed
-STATIC_UNIT_TESTED void blackboxAdvanceIterationTimers(void);
-extern int32_t blackboxSInterval;
-extern int32_t blackboxSlowFrameIterationTimer;
-#endif

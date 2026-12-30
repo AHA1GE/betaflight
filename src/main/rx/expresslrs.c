@@ -46,7 +46,6 @@
 #include "common/filter.h"
 
 #include "drivers/io.h"
-#include "drivers/nvic.h"
 #include "drivers/rx/rx_spi.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
@@ -74,6 +73,8 @@
 #include "rx/expresslrs_impl.h"
 #include "rx/expresslrs_telemetry.h"
 
+static const timerHardware_t elrsTimerHw = { .tim = (timerResource_t *)RX_EXPRESSLRS_TIMER_INSTANCE };
+
 UNIT_TESTED elrsReceiver_t receiver;
 static const uint8_t BindingUID[6] = {0,1,2,3,4,5}; // Special binding UID values
 static uint16_t crcInitializer = 0;
@@ -100,8 +101,6 @@ static void rssiFilterReset(void)
     simpleLPFilterInit(&rsnrFilter, 2, 5);
 #endif //USE_RX_RSNR
 }
-
-#define PACKET_HANDLING_TO_TOCK_ISR_DELAY_US 250
 
 //
 // Event pair recorder
@@ -166,7 +165,6 @@ typedef struct phaseLockState_s {
 
     int32_t offsetUs;
     int32_t offsetDeltaUs;
-    int32_t previousOffsetUs;
 } phaseLockState_t;
 
 static phaseLockState_t pl;
@@ -196,9 +194,15 @@ static uint8_t mspBuffer[ELRS_MSP_BUFFER_SIZE];
 // Stick unpacking
 //
 
+DEFINE_SCALE_FN(scaleRangeLq, 0, 100, 988, 2011)
+
 static void setRssiChannelData(uint16_t *rcData)
 {
-    rcData[ELRS_LQ_CHANNEL] = scaleRange(receiver.uplinkLQ, 0, 100, 988, 2011);
+#ifdef USE_ELRSV4
+    // In ELRS V4, Arm (ch5) is copied to ch14 to mimic the behavior of the fullres modes which have it as an extra channel
+    rcData[ELRS_ARM_V4_CHANNEL] = rcData[ELRS_ARM_V3_CHANNEL];
+#endif
+    rcData[ELRS_LQ_CHANNEL] = scaleRangeLq(receiver.uplinkLQ);
     rcData[ELRS_RSSI_CHANNEL] = scaleRange(constrain(receiver.rssiFiltered, receiver.rfPerfParams->sensitivity, -50), receiver.rfPerfParams->sensitivity, -50, 988, 2011);
 }
 
@@ -223,7 +227,7 @@ static void unpackAnalogChannelData(uint16_t *rcData, volatile elrsOtaPacket_t c
     }
 
     // The low latency switch
-    rcData[4] = convertSwitch1b(otaPktPtr->rc.ch4);
+    rcData[ELRS_ARM_V3_CHANNEL] = convertSwitch1b(otaPktPtr->rc.ch4);
 }
 
 /**
@@ -279,12 +283,17 @@ static void unpackChannelDataHybridWide(uint16_t *rcData, volatile elrsOtaPacket
     } else {
         uint8_t bins;
         uint16_t switchValue;
-        if (currTlmDenom > 1 && currTlmDenom < 8) {
-            bins = 63;
-            switchValue = switchByte & 0x3F; // 6-bit
-        } else {
+    #ifndef USE_ELRSV4
+        // ELRS V3 switched between 6 and 7 bit mode depending on TLM ratio
+        // ELRS V4 always uses 6 bit mode
+        if (currTlmDenom < 2 || currTlmDenom > 4) {
             bins = 127;
             switchValue = switchByte & 0x7F; // 7-bit
+        } else
+    #endif
+        {
+            bins = 63;
+            switchValue = switchByte & 0x3F; // 6-bit
         }
 
         rcData[5 + wideSwitchIndex] = convertSwitchNb(switchValue, bins);
@@ -340,7 +349,7 @@ static void setRfLinkRate(const uint8_t index)
         receiver.modParams->cr,
         receiver.currentFreq,
         receiver.modParams->preambleLen,
-        receiver.UID[5] & 0x01,
+        receiver.inBindingMode || (receiver.UID[5] & 0x01),
         elrsUidToSeed(receiver.UID),
         crcInitializer,
         receiver.modParams->radioType == RADIO_TYPE_SX128x_FLRC
@@ -357,7 +366,11 @@ static void setRfLinkRate(const uint8_t index)
     telemBurstValid = false;
 
 #ifdef USE_RX_LINK_QUALITY_INFO
+  #ifndef USE_ELRSV4
     rxSetRfMode((uint8_t)receiver.modParams->enumRate);
+  #else
+    rxSetRfMode((uint8_t)receiver.modParams->v4Rate);
+  #endif
 #endif
 }
 
@@ -414,21 +427,30 @@ static void expressLrsSendTelemResp(void)
     elrsOtaPacket_t otaPkt = {0};
 
     receiver.alreadyTelemResp = true;
-    otaPkt.type = ELRS_TLM_PACKET;
 
-    if (nextTelemetryType == ELRS_TELEMETRY_TYPE_LINK || !isTelemetrySenderActive()) {
-        otaPkt.tlm_dl.type = ELRS_TELEMETRY_TYPE_LINK;
-        otaPkt.tlm_dl.ul_link_stats.uplink_RSSI_1 = receiver.rssiFiltered > 0 ? 0 : -receiver.rssiFiltered;
-        otaPkt.tlm_dl.ul_link_stats.uplink_RSSI_2 = 0; //diversity not supported
-        otaPkt.tlm_dl.ul_link_stats.antenna = 0;
-        otaPkt.tlm_dl.ul_link_stats.modelMatch = connectionHasModelMatch;
-        otaPkt.tlm_dl.ul_link_stats.lq = receiver.uplinkLQ;
-        otaPkt.tlm_dl.ul_link_stats.SNR = meanAccumulatorCalc(&snrFilter, -16);
+    uint8_t mspConfirm =
 #ifdef USE_MSP_OVER_TELEMETRY
-        otaPkt.tlm_dl.ul_link_stats.mspConfirm = getCurrentMspConfirm() ? 1 : 0;
-#else
-        otaPkt.tlm_dl.ul_link_stats.mspConfirm = 0;
+        getCurrentMspConfirm() ? 1 :
 #endif
+        0;
+    if (nextTelemetryType == ELRS_TELEMETRY_TYPE_LINK || !isTelemetrySenderActive()) {
+
+        otaPkt.type = ELRS_TLM_PACKET;
+#ifndef USE_ELRSV4
+        otaPkt.tlm_dl.type = ELRS_TELEMETRY_TYPE_LINK;
+        otaPkt.tlm_dl.ul_link_stats.stats.mspConfirm = mspConfirm;
+#else
+        otaPkt.tlm_dl.mspConfirm = mspConfirm;
+        otaPkt.tlm_dl.ul_link_stats.stats.trueDiversityAvailable = 0; // no TrueDiversity SPI SX1280
+        otaPkt.tlm_dl.packageIndex = getCurrentTelemetryPayload(otaPkt.tlm_dl.ul_link_stats.payload, sizeof(otaPkt.tlm_dl.ul_link_stats.payload));
+#endif
+        otaPkt.tlm_dl.ul_link_stats.stats.uplink_RSSI_1 = receiver.rssiFiltered > 0 ? 0 : -receiver.rssiFiltered;
+        otaPkt.tlm_dl.ul_link_stats.stats.uplink_RSSI_2 = 0; //diversity not supported
+        otaPkt.tlm_dl.ul_link_stats.stats.antenna = 0;
+        otaPkt.tlm_dl.ul_link_stats.stats.modelMatch = connectionHasModelMatch;
+        otaPkt.tlm_dl.ul_link_stats.stats.lq = receiver.uplinkLQ;
+        otaPkt.tlm_dl.ul_link_stats.stats.SNR = meanAccumulatorCalc(&snrFilter, -16);
+
         nextTelemetryType = ELRS_TELEMETRY_TYPE_DATA;
         // Start the count at 1 because the next will be DATA and doing +1 before checking
         // against Max below is for some reason 10 bytes more code
@@ -440,11 +462,26 @@ static void expressLrsSendTelemResp(void)
             nextTelemetryType = ELRS_TELEMETRY_TYPE_LINK;
         }
 
+#ifndef USE_ELRSV4
+        otaPkt.type = ELRS_TLM_PACKET;
         otaPkt.tlm_dl.type = ELRS_TELEMETRY_TYPE_DATA;
-        otaPkt.tlm_dl.packageIndex = getCurrentTelemetryPayload(otaPkt.tlm_dl.payload);
+#else
+        otaPkt.type = ELRS_MSP_DATA_PACKET;
+        otaPkt.tlm_dl.mspConfirm = mspConfirm;
+#endif
+        otaPkt.tlm_dl.packageIndex = getCurrentTelemetryPayload(otaPkt.tlm_dl.payload, sizeof(otaPkt.tlm_dl.payload));
     }
 
-    uint16_t crc = calcCrc14((uint8_t *) &otaPkt, 7, crcInitializer);
+#ifndef USE_ELRSV4
+    uint8_t nonceValidator = 0;
+#else
+    // This is a hack because this implementation sends telemetry right after a packet is received
+    // this is not a problem for all rates except F500, which will send telemetry in the previous
+    // packet period, which 4.0 will not accept, so we fake the validator to be in the correct/wrong period
+    bool isF500 = receiver.modParams->v4Rate == RATE_FLRC_2G4_500HZ;
+    uint8_t nonceValidator = receiver.nonceRX + (isF500 ? 0 : 1);
+#endif
+    uint16_t crc = calcCrc14((uint8_t *) &otaPkt, 7, crcInitializer ^ nonceValidator);
     otaPkt.crcHigh = (crc >> 8);
     otaPkt.crcLow = crc;
     memcpy((uint8_t *) telemetryPacket, (uint8_t *) &otaPkt, ELRS_RX_TX_BUFF_SIZE);
@@ -458,11 +495,11 @@ static void updatePhaseLock(void)
 
         pl.offsetUs = simpleLPFilterUpdate(&pl.offsetFilter, pl.rawOffsetUs);
         pl.offsetDeltaUs = simpleLPFilterUpdate(&pl.offsetDxFilter, pl.rawOffsetUs - pl.previousRawOffsetUs);
+        pl.previousRawOffsetUs = pl.rawOffsetUs;
 
         if (receiver.timerState == ELRS_TIM_LOCKED) {
-            // limit rate of freq offset adjustment, use slot 1 because
-            // telemetry can fall on slot 1 and will never get here
-            if (receiver.nonceRX % 8 == 1) {
+            // limit rate of freq offset adjustment
+            if (receiver.nonceRX % 8 == 0) {
                 if (pl.offsetUs > 0) {
                     expressLrsTimerIncreaseFrequencyOffset();
                 } else if (pl.offsetUs < 0) {
@@ -477,13 +514,9 @@ static void updatePhaseLock(void)
             expressLrsUpdatePhaseShift(pl.offsetUs >> 2);
         }
 
-        pl.previousOffsetUs = pl.offsetUs;
-        pl.previousRawOffsetUs = pl.rawOffsetUs;
-
         expressLrsTimerDebug();
-
-        DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 0, pl.rawOffsetUs);
-        DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 1, pl.offsetUs);
+        DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 0, pl.rawOffsetUs);  //!< Raw Phase Offset [unit:us]
+        DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 1, pl.offsetUs);     //!< Filtered Phase Offset [unit:us]
     }
 
     phaseLockEprReset();
@@ -493,7 +526,8 @@ static void updatePhaseLock(void)
 void expressLrsOnTimerTickISR(void) // this is 180 out of phase with the other callback, occurs mid-packet reception
 {
     updatePhaseLock();
-    receiver.nonceRX += 1;
+    if (!receiver.inBindingMode)
+        receiver.nonceRX += 1;
 
     // Save the LQ value before the inc() reduces it by 1
     receiver.uplinkLQ = lqGet();
@@ -520,8 +554,43 @@ void expressLrsOnTimerTockISR(void)
 
 static uint16_t lostConnectionCounter = 0;
 
-static void lostConnection(void)
+// Temporary diagnostics for transitory SPI ELRS link faults, reported in
+// DEBUG_RX_EXPRESSLRS_SPI slots 4..7. Remove once the fault is identified.
+typedef enum {
+    ELRS_LOST_NONE = 0,
+    ELRS_LOST_RATE_CHANGE,       // forced rf mode change
+    ELRS_LOST_TENTATIVE_TIMEOUT, // tentative lock timed out
+    ELRS_LOST_PACKET_TIMEOUT,    // disconnect pending, or packet gap > disconnectTimeoutMs
+    ELRS_LOST_CHAOS_RESYNC,      // phase lock chaos resync
+    ELRS_LOST_STOP               // expressLrsStop()
+} lostConnectionReason_e;
+
+static uint8_t lostConnectionReason = ELRS_LOST_NONE;
+static uint32_t lastRcPacketMs = 0;  // when an RC payload last passed the connected/modelmatch gate
+
+// A resync - tentativeConnection() straight back to gotConnection() - does not
+// pass through lostConnection(), so neither lostConnectionCounter nor
+// lostConnectionReason above records one. That is the path a log with timerState
+// dropping LOCKED -> TENTATIVE and a lost connection count still at zero has
+// taken, and these are what identify it.
+//
+// Reported in DEBUG_RX_EXPRESSLRS_PHASELOCK slots 4..7 rather than the slots
+// above, so that a resync can be read against the phase offset and timer
+// frequency offset in slots 0..3 that preceded it: a counter drifting away a
+// tick at a time and a counter jumping in one step have different causes.
+#define ELRS_RESYNC_WAS_DISCONNECTED  (1 << 0)
+#define ELRS_RESYNC_NONCE_MISMATCH    (1 << 1)
+#define ELRS_RESYNC_FHSS_MISMATCH     (1 << 2)
+#define ELRS_RESYNC_MODELMATCH_CHANGE (1 << 3)
+
+static uint16_t resyncCounter = 0;
+static uint8_t resyncTrigger = 0;   // bitmask of the ELRS_RESYNC_* causes above
+static int8_t resyncNonceDelta = 0; // local minus transmitter, at the last resync
+static int8_t resyncFhssDelta = 0;
+
+static void lostConnection(const lostConnectionReason_e reason)
 {
+    lostConnectionReason = reason;
     lostConnectionCounter++;
 
     receiver.rfModeCycleMultiplier = 1;
@@ -619,17 +688,41 @@ static void initializeReceiver(void)
     receiver.rfModeCycleMultiplier = ELRS_MODE_CYCLE_MULTIPLIER_SLOW / 2;
 }
 
+static void OtaUpdateCrcInitFromUid(void)
+{
+    if (receiver.inBindingMode) {
+        // Binding mode uses 0 for ELRS V3 or the version for ELRS V4
+#ifndef USE_ELRSV4
+        crcInitializer = 0;
+#else
+        crcInitializer = ELRS_OTA_VERSION_ID;
+#endif
+    } else {
+        crcInitializer = (receiver.UID[4] << 8) | receiver.UID[5];
+        // The version is XORed to the low byte for ELRS V3 or the high byte for ELRS V4
+#ifndef USE_ELRSV4
+        crcInitializer ^= ELRS_OTA_VERSION_ID;
+#else
+        // shift OTA_VERSION_ID to the high byte to leave room for
+        // xor-ing in the nonce in the GenerateCRC and ValidateCRC function
+        crcInitializer ^= (uint16_t)ELRS_OTA_VERSION_ID << 8;
+#endif
+    }
+}
+
 static void unpackBindPacket(volatile uint8_t *packet)
 {
+    // Binding over MSP only contains 4 bytes due to packet size limitations, clear out any leading bytes
+    rxExpressLrsSpiConfigMutable()->UID[0] = 0;
+    rxExpressLrsSpiConfigMutable()->UID[1] = 0;
     rxExpressLrsSpiConfigMutable()->UID[2] = packet[0];
     rxExpressLrsSpiConfigMutable()->UID[3] = packet[1];
     rxExpressLrsSpiConfigMutable()->UID[4] = packet[2];
     rxExpressLrsSpiConfigMutable()->UID[5] = packet[3];
 
     receiver.UID = rxExpressLrsSpiConfigMutable()->UID;
-    crcInitializer = (receiver.UID[4] << 8) | receiver.UID[5];
-    crcInitializer ^= ELRS_OTA_VERSION_ID;
     receiver.inBindingMode = false;
+    OtaUpdateCrcInitFromUid();
     receiver.configChanged = true; //after initialize as it sets it to false
 }
 
@@ -652,11 +745,16 @@ static void processRFMspPacket(volatile elrsOtaPacket_t const * const otaPktPtr)
         return;
     }
 
+#ifndef USE_ELRSV4
     bool currentMspConfirmValue = getCurrentMspConfirm();
+#endif
     receiveMspData(otaPktPtr->msp_ul.packageIndex, otaPktPtr->msp_ul.payload);
+#ifndef USE_ELRSV4
+    // If the confirm value flipped, then send a linkstats next to send the new confirm bit
     if (currentMspConfirmValue != getCurrentMspConfirm()) {
         nextTelemetryType = ELRS_TELEMETRY_TYPE_LINK;
     }
+#endif
     if (hasFinishedMspData()) {
         if (mspBuffer[ELRS_MSP_COMMAND_INDEX] == ELRS_MSP_SET_RX_CONFIG && mspBuffer[ELRS_MSP_COMMAND_INDEX + 1] == ELRS_MSP_MODEL_ID) { //mspReceiverComplete
             if (rxExpressLrsSpiConfig()->modelId != mspBuffer[9]) { //UpdateModelMatch
@@ -676,7 +774,11 @@ static void processRFMspPacket(volatile elrsOtaPacket_t const * const otaPktPtr)
 static bool processRFSyncPacket(volatile elrsOtaPacket_t const * const otaPktPtr, const uint32_t timeStampMs)
 {
     // Verify the first two of three bytes of the binding ID, which should always match
-    if (otaPktPtr->sync.UID3 != receiver.UID[3] || otaPktPtr->sync.UID4 != receiver.UID[4]) {
+    if (
+#ifndef USE_ELRSV4
+        otaPktPtr->sync.UID3 != receiver.UID[3] ||
+#endif
+        otaPktPtr->sync.UID4 != receiver.UID[4]) {
         return false;
     }
 
@@ -706,7 +808,24 @@ static bool processRFSyncPacket(volatile elrsOtaPacket_t const * const otaPktPtr
     uint8_t modelXor = (~rxExpressLrsSpiConfig()->modelId) & ELRS_MODELMATCH_MASK;
     bool modelMatched = otaPktPtr->sync.UID5 == (receiver.UID[5] ^ modelXor);
 
-    if (receiver.connectionState == ELRS_DISCONNECTED || receiver.nonceRX != otaPktPtr->sync.nonce || fhssGetCurrIndex() != otaPktPtr->sync.fhssIndex || connectionHasModelMatch != modelMatched) {
+    const bool wasDisconnected = receiver.connectionState == ELRS_DISCONNECTED;
+    const bool nonceMismatch = receiver.nonceRX != otaPktPtr->sync.nonce;
+    const bool fhssMismatch = fhssGetCurrIndex() != otaPktPtr->sync.fhssIndex;
+    const bool modelMatchChanged = connectionHasModelMatch != modelMatched;
+
+    if (wasDisconnected || nonceMismatch || fhssMismatch || modelMatchChanged) {
+        // Recorded before the counters below are overwritten, since the size of
+        // the divergence is the measurement. Both wrap, so the difference is
+        // taken as signed and is only meaningful while it stays small - which is
+        // the case this is here to tell apart.
+        resyncTrigger = (wasDisconnected ? ELRS_RESYNC_WAS_DISCONNECTED : 0)
+                      | (nonceMismatch ? ELRS_RESYNC_NONCE_MISMATCH : 0)
+                      | (fhssMismatch ? ELRS_RESYNC_FHSS_MISMATCH : 0)
+                      | (modelMatchChanged ? ELRS_RESYNC_MODELMATCH_CHANGE : 0);
+        resyncNonceDelta = (int8_t)(receiver.nonceRX - otaPktPtr->sync.nonce);
+        resyncFhssDelta = (int8_t)(fhssGetCurrIndex() - otaPktPtr->sync.fhssIndex);
+        resyncCounter++;
+
         fhssSetCurrIndex(otaPktPtr->sync.fhssIndex);
         receiver.nonceRX = otaPktPtr->sync.nonce;
 
@@ -724,6 +843,7 @@ static bool processRFSyncPacket(volatile elrsOtaPacket_t const * const otaPktPtr
 static bool validatePacketCrcStd(volatile elrsOtaPacket_t * const otaPktPtr)
 {
     uint16_t const inCRC = ((uint16_t) otaPktPtr->crcHigh << 8) + otaPktPtr->crcLow;
+#ifndef USE_ELRSV4
     // For smHybrid the CRC only has the packet type in byte 0
     // For smWide the FHSS slot is added to the CRC in byte 0 on PACKET_TYPE_RCDATAs
     if (otaPktPtr->type == ELRS_RC_DATA_PACKET && receiver.switchMode == SM_WIDE) {
@@ -731,7 +851,12 @@ static bool validatePacketCrcStd(volatile elrsOtaPacket_t * const otaPktPtr)
     } else {
         otaPktPtr->crcHigh = 0;
     }
-    uint16_t const calculatedCRC = calcCrc14((uint8_t *) otaPktPtr, 7, crcInitializer);
+    uint16_t nonceValidator = 0;
+#else
+    uint16_t nonceValidator = (otaPktPtr->type == ELRS_SYNC_PACKET) ? 0 : receiver.nonceRX;
+    otaPktPtr->crcHigh = 0;
+#endif
+    uint16_t const calculatedCRC = calcCrc14((uint8_t *) otaPktPtr, 7, crcInitializer ^ nonceValidator);
     return inCRC == calculatedCRC;
 }
 
@@ -742,7 +867,7 @@ rx_spi_received_e processRFPacket(volatile uint8_t *payload, uint32_t timeStampU
     if (!validatePacketCrcStd(otaPktPtr)) {
         return RX_SPI_RECEIVED_NONE;
     }
-
+    const uint32_t PACKET_HANDLING_TO_TOCK_ISR_DELAY_US = 250;
     phaseLockEprEvent(EPR_EXTERNAL, timeStampUs + PACKET_HANDLING_TO_TOCK_ISR_DELAY_US);
 
     bool shouldStartTimer = false;
@@ -755,10 +880,18 @@ rx_spi_received_e processRFPacket(volatile uint8_t *payload, uint32_t timeStampU
         // Must be fully connected to process RC packets, prevents processing RC
         // during sync, where packets can be received before connection
         if (receiver.connectionState == ELRS_CONNECTED && connectionHasModelMatch) {
+            lastRcPacketMs = timeStampMs;
             if (receiver.switchMode == SM_WIDE) {
                 wideSwitchIndex = hybridWideNonceToSwitchIndex(receiver.nonceRX);
-                if ((currTlmDenom < 8) || wideSwitchIndex == 7) {
-                    confirmCurrentTelemetryPayload((otaPktPtr->rc.switches & 0x40) >> 6);
+#ifndef USE_ELRSV4
+                // In ELRS V3 WIDE mode the confrm bit is only in every packet in 1:2 or 1:4 TLM ratio
+                // In ELRS V4 the confirm bit is in every RC_DATA packet
+                bool telemInEveryPacket = (currTlmDenom > 1) && (currTlmDenom < 8);
+#else
+                bool telemInEveryPacket = true;
+#endif
+                if (telemInEveryPacket || wideSwitchIndex == 7) {
+                    confirmCurrentTelemetryPayload(otaPktPtr->rc.switches & (1 << 6));
                 }
             } else {
                 confirmCurrentTelemetryPayload(otaPktPtr->rc.switches & (1 << 6));
@@ -768,9 +901,6 @@ rx_spi_received_e processRFPacket(volatile uint8_t *payload, uint32_t timeStampU
         break;
     case ELRS_MSP_DATA_PACKET:
         processRFMspPacket(otaPktPtr);
-        break;
-    case ELRS_TLM_PACKET:
-        //not implemented
         break;
     case ELRS_SYNC_PACKET:
         shouldStartTimer = processRFSyncPacket(otaPktPtr, timeStampMs) && !receiver.inBindingMode;
@@ -831,7 +961,7 @@ static void cycleRfMode(const uint32_t timeStampMs)
     if (receiver.lockRFmode == false && (timeStampMs - receiver.rfModeCycledAtMs) > (receiver.cycleIntervalMs * receiver.rfModeCycleMultiplier)) {
         receiver.rfModeCycledAtMs = timeStampMs;
         receiver.lastSyncPacketMs = timeStampMs;           // reset this variable
-        receiver.rateIndex = (receiver.rateIndex + 1) % ELRS_RATE_MAX;
+        receiver.rateIndex = (receiver.rateIndex + 1) % (domainIsTeam24() ? ELRS_RATE_MAX_24 : ELRS_RATE_MAX_900);
         setRfLinkRate(receiver.rateIndex); // switch between rates
         receiver.statsUpdatedAtMs = timeStampMs;
         lqReset();
@@ -935,17 +1065,15 @@ bool expressLrsSpiInit(const struct rxSpiConfig_s *rxConfig, struct rxRuntimeSta
         || rxExpressLrsSpiConfig()->UID[4] || rxExpressLrsSpiConfig()->UID[5]) {
         receiver.inBindingMode = false;
         receiver.UID = rxExpressLrsSpiConfig()->UID;
-        crcInitializer = (receiver.UID[4] << 8) | receiver.UID[5];
-        crcInitializer ^= ELRS_OTA_VERSION_ID;
     } else {
         receiver.inBindingMode = true;
         receiver.UID = BindingUID;
-        crcInitializer = 0;
     }
+    OtaUpdateCrcInitFromUid();
 
     expressLrsPhaseLockReset();
 
-    expressLrsInitialiseTimer(RX_EXPRESSLRS_TIMER_INSTANCE, &receiver.timerUpdateCb);
+    expressLrsInitialiseTimer(&elrsTimerHw, &receiver.timerUpdateCb);
     expressLrsTimerStop();
 
     generateCrc14Table();
@@ -957,7 +1085,7 @@ bool expressLrsSpiInit(const struct rxSpiConfig_s *rxConfig, struct rxRuntimeSta
 #endif
 
     // Timer IRQs must only be enabled after the receiver is configured otherwise race conditions occur.
-    expressLrsTimerEnableIRQs();
+    expressLrsTimerEnableIRQs(&elrsTimerHw);
 
     return true;
 }
@@ -965,7 +1093,7 @@ bool expressLrsSpiInit(const struct rxSpiConfig_s *rxConfig, struct rxRuntimeSta
 static void handleConnectionStateUpdate(const uint32_t timeStampMs)
 {
     if ((receiver.connectionState != ELRS_DISCONNECTED) && (receiver.modParams->index != receiver.nextRateIndex)) {  // forced change
-        lostConnection();
+        lostConnection(ELRS_LOST_RATE_CHANGE);
         receiver.lastSyncPacketMs = timeStampMs;         // reset this variable to stop rf mode switching and add extra time
         receiver.rfModeCycledAtMs = timeStampMs;         // reset this variable to stop rf mode switching and add extra time
         setRssiDirect(0, RSSI_SOURCE_RX_PROTOCOL);
@@ -981,7 +1109,7 @@ static void handleConnectionStateUpdate(const uint32_t timeStampMs)
     }
 
     if (receiver.connectionState == ELRS_TENTATIVE && ((timeStampMs - receiver.lastSyncPacketMs) > receiver.rfPerfParams->rxLockTimeoutMs)) {
-        lostConnection();
+        lostConnection(ELRS_LOST_TENTATIVE_TIMEOUT);
         receiver.rfModeCycledAtMs = timeStampMs;
         receiver.lastSyncPacketMs = timeStampMs;
     }
@@ -1001,7 +1129,7 @@ static void handleConnectionStateUpdate(const uint32_t timeStampMs)
 
     if ((receiver.connectionState == ELRS_DISCONNECT_PENDING) || // check if we lost conn.
         ((receiver.connectionState == ELRS_CONNECTED) && ((uint32_t)lastPacketDeltaMs > receiver.rfPerfParams->disconnectTimeoutMs))) {
-        lostConnection();
+        lostConnection(ELRS_LOST_PACKET_TIMEOUT);
     }
 
     if ((receiver.connectionState == ELRS_TENTATIVE) && (abs(pl.offsetDeltaUs) <= 10) && (pl.offsetUs < 100) && (lqGet() > minLqForChaos())) {
@@ -1013,7 +1141,7 @@ static void handleConnectionStateUpdate(const uint32_t timeStampMs)
     }
 
     if ((receiver.connectionState == ELRS_CONNECTED) && (abs(pl.offsetDeltaUs) > 10) && (pl.offsetUs >= 100) && (lqGet() <= minLqForChaos())) {
-        lostConnection(); // SPI: resync when we're in chaos territory
+        lostConnection(ELRS_LOST_CHAOS_RESYNC); // SPI: resync when we're in chaos territory
     }
 }
 
@@ -1093,8 +1221,9 @@ static void enterBindingMode(void)
 {
     // Set UID to special binding values
     receiver.UID = BindingUID;
-    crcInitializer = 0;
     receiver.inBindingMode = true;
+    receiver.nonceRX = 0;
+    OtaUpdateCrcInitFromUid();
 
     setRfLinkRate(bindingRateIndex);
     receiver.startReceiving();
@@ -1137,10 +1266,22 @@ rx_spi_received_e expressLrsDataReceived(uint8_t *payloadBuffer)
     handleConfigUpdate(timeStampMs);
     handleLinkStatsUpdate(timeStampMs);
 
-    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 0, lostConnectionCounter);
-    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 1, receiver.rssiFiltered);
-    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 2, receiver.snr / 4);
-    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 3, receiver.uplinkLQ);
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 0, lostConnectionCounter);  //!< Lost Connection Count
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 1, receiver.rssiFiltered);  //!< Filtered RSSI [unit:dBm]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 2, receiver.snr / 4);       //!< SNR [unit:dB]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 3, receiver.uplinkLQ);      //!< Uplink Link Quality [unit:%]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 4, constrain(cmp32(timeStampMs, lastRcPacketMs), 0, 30000));  //!< RC Payload Age [unit:ms]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 5, connectionHasModelMatch);                                  //!< Model Match
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 6, lostConnectionReason);                                     //!< Last Lost Connection Reason [enum:lostConnectionReason_e]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_SPI, 7, receiver.connectionState | (receiver.timerState << 8));     //!< Connection State | Timer State << 8
+
+    // Slots 0..3 of this mode are written from the packet handler and the timer
+    // driver, so they hold their last value through an outage. These four are
+    // written here instead, and so stay live while nothing is being received.
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 4, resyncCounter);     //!< Resync Count
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 5, resyncTrigger);     //!< Resync Trigger Bits [flags:Was Disconnected|Nonce Mismatch|FHSS Mismatch|Model Match Change]
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 6, resyncNonceDelta);  //!< Resync Nonce Delta
+    DEBUG_SET(DEBUG_RX_EXPRESSLRS_PHASELOCK, 7, resyncFhssDelta);   //!< Resync FHSS Index Delta
 
     receiver.inBindingMode ? rxSpiLedBlinkBind() : rxSpiLedBlinkRxLoss(rfPacketStatus);
 
@@ -1155,7 +1296,7 @@ rx_spi_received_e expressLrsDataReceived(uint8_t *payloadBuffer)
 void expressLrsStop(void)
 {
     if (receiver.started) {
-        lostConnection();
+        lostConnection(ELRS_LOST_STOP);
     }
 }
 

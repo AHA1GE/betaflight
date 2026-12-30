@@ -22,7 +22,7 @@
 
 #include <stdint.h>
 
-#if !defined(UNIT_TEST)
+#if !defined(PLATFORM_CUSTOM_BASEPRI_NB)
 // BASEPRI manipulation functions
 // only set_BASEPRI is implemented in device library. It does always create memory barrier
 // missing versions are implemented here
@@ -41,49 +41,6 @@ __attribute__( ( always_inline ) ) static inline void __set_BASEPRI_MAX_nb(uint3
 
 #endif
 
-#if defined(UNIT_TEST)
-// atomic related functions for unittest.
-
-extern uint8_t atomic_BASEPRI;
-
-static inline uint8_t __get_BASEPRI(void)
-{
-    return atomic_BASEPRI;
-}
-
-// restore BASEPRI (called as cleanup function), with global memory barrier
-static inline void __basepriRestoreMem(uint8_t *val)
-{
-    atomic_BASEPRI = *val;
-    asm volatile ("": : :"memory"); // compiler memory barrier
-}
-
-// increase BASEPRI, with global memory barrier, returns true
-static inline uint8_t __basepriSetMemRetVal(uint8_t prio)
-{
-    if(prio && (atomic_BASEPRI == 0 || atomic_BASEPRI > prio)) {
-        atomic_BASEPRI = prio;
-    }
-    asm volatile ("": : :"memory"); // compiler memory barrier
-    return 1;
-}
-
-// restore BASEPRI (called as cleanup function), no memory barrier
-static inline void __basepriRestore(uint8_t *val)
-{
-    atomic_BASEPRI = *val;
-}
-
-// increase BASEPRI, no memory barrier, returns true
-static inline uint8_t __basepriSetRetVal(uint8_t prio)
-{
-    if(prio && (atomic_BASEPRI == 0 || atomic_BASEPRI > prio)) {
-        atomic_BASEPRI = prio;
-    }
-    return 1;
-}
-
-#else
 // ARM BASEPRI manipulation
 
 // restore BASEPRI (called as cleanup function), with global memory barrier
@@ -111,8 +68,6 @@ static inline uint8_t __basepriSetRetVal(uint8_t prio)
     __set_BASEPRI_MAX_nb(prio);
     return 1;
 }
-
-#endif
 
 // Run block with elevated BASEPRI (using BASEPRI_MAX), restoring BASEPRI on exit.
 // All exit paths are handled. Implemented as for loop, does intercept break and continue
@@ -149,7 +104,7 @@ static inline uint8_t __basepriSetRetVal(uint8_t prio)
 #define ATOMIC_BARRIER_LEAVE(dataPtr, refStr)                              \
     __asm__ volatile ("\t# barrier (" refStr ") leave\n" : "m" (*(dataPtr)))
 
-#if defined(__clang__)
+#if defined(__clang__) && defined(__APPLE__)
 // CLang version, using Objective C-style block
 // based on https://stackoverflow.com/questions/24959440/rewrite-gcc-cleanup-macro-with-nested-function-for-clang
 typedef void (^__cleanup_block)(void);
@@ -160,6 +115,16 @@ static inline void __do_cleanup(__cleanup_block * b) { (*b)(); }
     ATOMIC_BARRIER_ENTER(__UNIQL(__barrier), #data);                    \
     __cleanup_block __attribute__((cleanup(__do_cleanup), __unused__)) __UNIQL(__cleanup) = \
         ^{  ATOMIC_BARRIER_LEAVE(__UNIQL(__barrier), #data); };         \
+    do {} while(0)                                                      \
+/**/
+#elif defined(__clang__)
+// Clang on non-Apple: use nested function cleanup (clang supports it in C mode)
+#define ATOMIC_BARRIER(data)                                            \
+    __extension__ void  __UNIQL(__barrierEnd)(typeof(data) **__d) {     \
+         ATOMIC_BARRIER_LEAVE(*__d, #data);                             \
+    }                                                                   \
+    typeof(data) __attribute__((__cleanup__(__UNIQL(__barrierEnd)))) *__UNIQL(__barrier) = &data; \
+    ATOMIC_BARRIER_ENTER(__UNIQL(__barrier), #data);                    \
     do {} while(0)                                                      \
 /**/
 #else

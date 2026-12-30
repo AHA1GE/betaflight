@@ -32,15 +32,20 @@
 
 #include "build/debug.h"
 
-#include "drivers/adc_impl.h"
+#include "drivers/adc.h"
+#include "drivers/exti.h"
 #include "drivers/io.h"
 #include "drivers/dma.h"
+#include "drivers/dshot.h"
+#include "drivers/dshot_command.h"
 #include "drivers/motor_impl.h"
 #include "drivers/serial.h"
 #include "drivers/serial_tcp.h"
 #include "drivers/system.h"
 #include "drivers/time.h"
+#include "drivers/usb_io.h"
 #include "drivers/pwm_output.h"
+#include "drivers/servo_impl.h"
 #include "drivers/pwm_output_impl.h"
 #include "drivers/light_led.h"
 
@@ -49,7 +54,10 @@
 
 #include "drivers/accgyro/accgyro_virtual.h"
 #include "drivers/barometer/barometer_virtual.h"
+#include "drivers/compass/compass_virtual.h"
+#include "drivers/pitot/pitot_virtual.h"
 #include "flight/imu.h"
+#include "flight/position.h"
 
 #include "config/feature.h"
 #include "config/config.h"
@@ -65,11 +73,36 @@
 #include "rx/rx.h"
 #include "rx/spektrum.h"
 
+#include "fc/rc.h"
+#include "fc/rc_controls.h"
+#include "fc/runtime_config.h"
+#include "sensors/adcinternal.h"
+#include "sensors/current.h"
+#include "sensors/sensors.h"
+#include "sensors/voltage.h"
+#include "pg/flight_plan.h"
+
 #include "io/gps.h"
 #include "io/gps_virtual.h"
 
 #include "dyad.h"
 #include "udplink.h"
+#include "sitl_attitude.h"
+#include "sitl_sensors.h"
+#include "sitl_gyro.h"
+#include "sitl_rate.h"
+#include "sitl_dshot.h"
+#ifdef _WIN32
+#include "sitl_win32.h"
+#endif
+
+// ENABLE_GAZEBO_BRIDGE selects the Gazebo-specific packet handling below
+// (pressure derived from altitude, attitude quaternion conjugation). target.h
+// defaults it to 1; configs set 0 for the legacy bridges. Require it to be
+// explicitly 0 or 1 so an accidental non-boolean value (which would quietly read
+// as "Gazebo") fails the build instead.
+STATIC_ASSERT((ENABLE_GAZEBO_BRIDGE) == 0 || (ENABLE_GAZEBO_BRIDGE) == 1,
+              ENABLE_GAZEBO_BRIDGE_must_be_0_or_1);
 
 uint32_t SystemCoreClock;
 
@@ -78,36 +111,207 @@ static rc_packet rcPkt;
 static servo_packet pwmPkt;
 static servo_packet_raw pwmRawPkt;
 
+// written by the FDM thread, read by the battery tasks
+static uint16_t adcSamples[ADC_SOURCE_COUNT];
+
+void adcInit(const struct adcConfig_s *config)
+{
+    UNUSED(config);
+}
+
+uint16_t adcGetValue(adcSource_e source)
+{
+    return (source > ADC_NONE && source < ADC_SOURCE_COUNT) ? __atomic_load_n(&adcSamples[source], __ATOMIC_RELAXED) : 0;
+}
+
 static bool rc_received = false;
 static bool fdm_received = false;
 
 static struct timespec start_time;
 static double simRate = 1.0;
+static sitlRateEstimator_t simRateEstimator;
+static sitlPause_t simPause;
+static pthread_mutex_t clockLock = PTHREAD_MUTEX_INITIALIZER;
+#define SITL_FDM_TIMEOUT_US (500 * 1000)  // no FDM packet for this long: no simulator
+#define SITL_RAW_OUTPUT_INTERVAL_US (50 * 1000)  // 20 Hz
+static uint64_t lastFdmRealUs;
 static pthread_t tcpWorker, udpWorker, udpWorkerRC;
 static bool workerRunning = true;
 static udpLink_t stateLink, pwmLink, pwmRawLink, rcLink;
-static pthread_mutex_t updateLock;
+// A lockstep simulator waits for one reply per FDM packet: keep the newest outputs until the next one
+static pthread_mutex_t outputLock;
+static bool fdmSinceReply;
+static bool outputsWaiting;
+static servo_packet pwmPktOut;
+static servo_packet_raw pwmRawPktOut;
 static pthread_mutex_t mainLoopLock;
 static char simulator_ip[32] = "127.0.0.1";
 
-#define PORT_PWM_RAW    9001    // Out
-#define PORT_PWM        9002    // Out
-#define PORT_STATE      9003    // In
-#define PORT_RC         9004    // In
+static const char *configFilePath = NULL;
+
+// GPX track logging for post-flight visualisation (enabled with --gpx)
+static FILE *gpxTrackFile = NULL;
+static bool gpxHeaderWritten = false;
+static bool gpxEnabled = false;
+
+#if ENABLE_FLIGHT_PLAN
+static const char *gpxWaypointTypeName(uint8_t type)
+{
+    switch (type) {
+    case WAYPOINT_TYPE_FLYOVER: return "FLYOVER";
+    case WAYPOINT_TYPE_FLYBY:   return "FLYBY";
+    case WAYPOINT_TYPE_HOLD:    return "HOLD";
+    case WAYPOINT_TYPE_LAND:    return "LAND";
+    default:                    return "UNKNOWN";
+    }
+}
+#endif
+
+static void gpxTrackOpen(void)
+{
+    gpxTrackFile = fopen("sitl_track.gpx", "w");
+    if (gpxTrackFile) {
+        fprintf(gpxTrackFile,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<gpx version=\"1.1\" creator=\"Betaflight SITL\"\n"
+            "     xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+
+#if ENABLE_FLIGHT_PLAN
+        // Flight plan waypoints as GPX points of interest
+        const flightPlanConfig_t *plan = flightPlanConfig();
+        for (uint8_t i = 0; i < plan->waypointCount && i < MAX_WAYPOINTS; i++) {
+            const waypoint_t *wp = &plan->waypoints[i];
+            fprintf(gpxTrackFile,
+                "  <wpt lat=\"%.7f\" lon=\"%.7f\">\n"
+                "    <ele>%.2f</ele>\n"
+                "    <name>WP%d %s</name>\n"
+                "  </wpt>\n",
+                (double)wp->latitude / 1e7,
+                (double)wp->longitude / 1e7,
+                (double)wp->altitude / 100.0,
+                i, gpxWaypointTypeName(wp->type));
+        }
+#endif
+
+        fprintf(gpxTrackFile,
+            "  <trk>\n"
+            "    <name>SITL Flight Track</name>\n"
+            "    <trkseg>\n");
+        gpxHeaderWritten = true;
+    }
+}
+
+static void gpxTrackWrite(double lat, double lon, double altM)
+{
+    if (!gpxTrackFile) {
+        gpxTrackOpen();
+    }
+    if (!gpxTrackFile) {
+        return;
+    }
+    char iso[32];
+    const time_t now = time(NULL);
+    struct tm tm_utc;
+    gmtime_r(&now, &tm_utc);
+    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    fprintf(gpxTrackFile,
+        "      <trkpt lat=\"%.7f\" lon=\"%.7f\">\n"
+        "        <ele>%.2f</ele>\n"
+        "        <time>%s</time>\n"
+        "      </trkpt>\n",
+        lat, lon, altM, iso);
+    fflush(gpxTrackFile);
+}
+
+static void gpxTrackClose(void)
+{
+    if (gpxTrackFile && gpxHeaderWritten) {
+        fprintf(gpxTrackFile,
+            "    </trkseg>\n"
+            "  </trk>\n"
+            "</gpx>\n");
+        fclose(gpxTrackFile);
+        gpxTrackFile = NULL;
+        gpxHeaderWritten = false;
+        printf("[SITL] GPS track written to sitl_track.gpx\n");
+    }
+}
+
+int sitlPortOffset = 0; // INSTANCE_PORT_STRIDE * --instance, also used by serial_tcp.c
+#define PORT_PWM_RAW    (9001 + sitlPortOffset)    // Out
+#define PORT_PWM        (9002 + sitlPortOffset)    // Out
+#define PORT_STATE      (9003 + sitlPortOffset)    // In
+#define PORT_RC         (9004 + sitlPortOffset)    // In
+#define INSTANCE_PORT_STRIDE 10    // per-instance port shift, wider than either block (8 TCP, 4 UDP)
+#define INSTANCE_MAX         99
 
 int targetParseArgs(int argc, char * argv[])
 {
-    //The first argument should be target IP.
-    if (argc > 1) {
-        strcpy(simulator_ip, argv[1]);
+#ifdef _WIN32
+    sitlWinInit();
+#endif
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Betaflight SITL\n");
+            printf("Usage: %s [options]\n", argv[0]);
+            printf("Options:\n");
+            printf("  --ip <address>     Simulator IP address (default: %s)\n", simulator_ip);
+#ifdef CONFIG_IN_FILE
+            printf("  --config <file>    Load CLI config file, save to EEPROM, and exit\n");
+#endif
+            printf("  --instance <n>     Add %d * n to all UDP and TCP ports, to run multiple instances\n", INSTANCE_PORT_STRIDE);
+            printf("  --gpx              Write GPS track to sitl_track.gpx\n");
+            printf("  --help, -h         Show this help message\n");
+            exit(0);
+#ifdef CONFIG_IN_FILE
+        } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            configFilePath = argv[++i];
+#endif
+        } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
+            strncpy(simulator_ip, argv[++i], sizeof(simulator_ip) - 1);
+            simulator_ip[sizeof(simulator_ip) - 1] = '\0';
+        } else if (strcmp(argv[i], "--instance") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *end;
+            const long instance = strtol(arg, &end, 10);
+            const bool isNumber = end != arg && *end == '\0';
+            if (!isNumber || instance < 0 || instance > INSTANCE_MAX) {
+                fprintf(stderr, "[SITL] Invalid instance: %s (must be 0 to %d)\n", arg, INSTANCE_MAX);
+                exit(1);
+            }
+            sitlPortOffset = INSTANCE_PORT_STRIDE * instance;
+        } else if (strcmp(argv[i], "--gpx") == 0) {
+            gpxEnabled = true;
+        } else {
+            fprintf(stderr, "[SITL] Unknown argument: %s (use --help for usage)\n", argv[i]);
+            exit(1);
+        }
     }
+
+#ifdef CONFIG_IN_FILE
+    if (configFilePath) {
+        FILE *fp = fopen(configFilePath, "r");
+        if (!fp) {
+            fprintf(stderr, "[SITL] Config file not found: %s\n", configFilePath);
+            exit(1);
+        }
+        fclose(fp);
+        printf("[SITL] Config file: %s (will load, save to EEPROM, and exit)\n", configFilePath);
+    }
+#endif
 
     printf("[SITL] The SITL will output to IP %s:%d (Gazebo) and %s:%d (RealFlightBridge)\n",
            simulator_ip, PORT_PWM, simulator_ip, PORT_PWM_RAW);
     return 0;
 }
 
-int timeval_sub(struct timespec *result, struct timespec *x, struct timespec *y);
+#ifdef CONFIG_IN_FILE
+const char *targetGetConfigFile(void)
+{
+    return configFilePath;
+}
+#endif
 
 int lockMainPID(void)
 {
@@ -118,25 +322,66 @@ int lockMainPID(void)
 #define ACC_SCALE (256 / 9.80665)
 #define GYRO_SCALE (16.4)
 
-static void sendMotorUpdate(void)
+// With outputLock held
+static void sendReply(void)
 {
-    udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
+    udpSend(&pwmLink, &pwmPktOut, sizeof(servo_packet));
+    udpSend(&pwmRawLink, &pwmRawPktOut, sizeof(servo_packet_raw));
+    fdmSinceReply = false;
+    outputsWaiting = false;
 }
+
+// One reply for each FDM packet: now if outputs are waiting, else with the next motor update. A paused main loop
+// sends nothing: reply now with the last outputs (a simulator may resend a frame until it gets one)
+static void replyToFdm(bool paused)
+{
+    pthread_mutex_lock(&outputLock);
+    if (outputsWaiting || paused) {
+        sendReply();
+    } else {
+        fdmSinceReply = true;
+    }
+    pthread_mutex_unlock(&outputLock);
+}
+
+static void printPause(bool paused)
+{
+    printf("[SITL] simulator %s\n", paused ? "paused" : "resumed");
+}
+
+static bool sitlClockAdvance(void);
 
 static void updateState(const fdm_packet* pkt)
 {
     static double last_timestamp = 0; // in seconds
     static uint64_t last_realtime = 0; // in uS
-    static struct timespec last_ts; // last packet
 
-    struct timespec now_ts;
-    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    struct gyroDev_s *gyroDev = __atomic_load_n(&virtualGyroDev, __ATOMIC_ACQUIRE);
+    if (gyroDev == NULL) {
+        return; // SITL is still booting
+    }
 
     const uint64_t realtime_now = micros64_real();
-    if (realtime_now > last_realtime + 500*1e3) { // 500ms timeout
+    if (!last_realtime || realtime_now > last_realtime + SITL_FDM_TIMEOUT_US) {
+        pthread_mutex_lock(&clockLock);
+        const bool resumed = sitlClockAdvance();
+        lastFdmRealUs = realtime_now;
+        // A step after a long gap ends a pause
+        const bool pauseChanged = last_realtime
+            && sitlPauseUpdate(&simPause, pkt->timestamp - last_timestamp, (realtime_now - last_realtime) * 1e-6);
+        const bool paused = simPause.paused;
+        simRate = 1.0;
+        pthread_mutex_unlock(&clockLock);
+        if (resumed) {
+            printPause(false);
+        }
+        if (pauseChanged) {
+            printPause(paused);
+        }
         last_timestamp = pkt->timestamp;
         last_realtime = realtime_now;
-        sendMotorUpdate();
+        sitlRateEstimatorReset(&simRateEstimator);
+        replyToFdm(paused);
         return;
     }
 
@@ -146,20 +391,94 @@ static void updateState(const fdm_packet* pkt)
     }
 
     int16_t x,y,z;
-    x = constrain(-pkt->imu_linear_acceleration_xyz[0] * ACC_SCALE, -32767, 32767);
-    y = constrain(-pkt->imu_linear_acceleration_xyz[1] * ACC_SCALE, -32767, 32767);
-    z = constrain(-pkt->imu_linear_acceleration_xyz[2] * ACC_SCALE, -32767, 32767);
-    virtualAccSet(virtualAccDev, x, y, z);
-//    printf("[acc]%lf,%lf,%lf\n", pkt->imu_linear_acceleration_xyz[0], pkt->imu_linear_acceleration_xyz[1], pkt->imu_linear_acceleration_xyz[2]);
+    // See sitlAccBodyFromSim() for the frame conversion.
+    double accX, accY, accZ;
+    sitlAccBodyFromSim(pkt->imu_linear_acceleration_xyz, ENABLE_GAZEBO_BRIDGE, &accX, &accY, &accZ);
+    x = constrain(accX * ACC_SCALE, -32767, 32767);
+    y = constrain(accY * ACC_SCALE, -32767, 32767);
+    z = constrain(accZ * ACC_SCALE, -32767, 32767);
+    struct accDev_s *accDev = __atomic_load_n(&virtualAccDev, __ATOMIC_ACQUIRE);
+    if (accDev) { // NULL while booting and with acc_hardware = NONE
+        virtualAccSet(accDev, x, y, z);
+    }
 
-    x = constrain(pkt->imu_angular_velocity_rpy[0] * GYRO_SCALE * RAD2DEG, -32767, 32767);
-    y = constrain(-pkt->imu_angular_velocity_rpy[1] * GYRO_SCALE * RAD2DEG, -32767, 32767);
-    z = constrain(-pkt->imu_angular_velocity_rpy[2] * GYRO_SCALE * RAD2DEG, -32767, 32767);
-    virtualGyroSet(virtualGyroDev, x, y, z);
-//    printf("[gyr]%lf,%lf,%lf\n", pkt->imu_angular_velocity_rpy[0], pkt->imu_angular_velocity_rpy[1], pkt->imu_angular_velocity_rpy[2]);
+    // Map simulator IMU angular velocity (FRD sensor frame) onto Betaflight gyro
+    // axes; see sitlGyroBodyFromSim() for the frame conversion.
+    double gyroRoll, gyroPitch, gyroYaw;
+    sitlGyroBodyFromSim(pkt->imu_angular_velocity_rpy, &gyroRoll, &gyroPitch, &gyroYaw);
+    x = constrain(gyroRoll  * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    y = constrain(gyroPitch * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    z = constrain(gyroYaw   * GYRO_SCALE * RAD2DEG, -32767, 32767);
+    virtualGyroSet(gyroDev, x, y, z);
+#if ENABLE_GAZEBO_BRIDGE
+    // Gazebo plugin doesn't fill pkt->pressure; derive from altitude using the
+    // standard atmosphere model: P = 101325 * (1 - 2.25577e-5 * h)^5.25588
+    const double altMeters = pkt->position_xyz[2];
+    const int32_t pressure = (int32_t)(101325.0 * pow(1.0 - 2.25577e-5 * altMeters, 5.25588));
+    virtualBaroSet(pressure, 2500);
+#else
+    // Legacy bridges (X-Plane, RealFlight) supply pressure directly in fdm_packet
+    virtualBaroSet((int32_t)pkt->pressure, 2500);
+#endif
+    const voltageSensorADCConfig_t *vbat = voltageSensorADCConfig(VOLTAGE_SENSOR_ADC_VBAT);
+    const uint16_t vrefMv = getVrefMv();
+    __atomic_store_n(&adcSamples[ADC_BATTERY], sitlAdcVoltageSample(pkt->battery_voltage, vbat->vbatscale,
+                     vbat->vbatresdivval, vbat->vbatresdivmultiplier, vrefMv), __ATOMIC_RELAXED);
+    __atomic_store_n(&adcSamples[ADC_CURRENT], sitlAdcCurrentSample(pkt->battery_current,
+                     currentSensorADCConfig()->scale, currentSensorADCConfig()->offset, vrefMv), __ATOMIC_RELAXED);
+    // A pressure that is not a number would stay in the pitot filter
+    virtualPitotSet(sitlPitotPressure(pkt->pitot_pressure), VIRTUAL_PITOT_TEMPERATURE_K);
+    // Reconstruct the body-to-world (NWU) attitude quaternion from the packet.
+    // Consumed by the direct-attitude path and by the virtual mag feed, which
+    // must use the same rotation or mag fusion fights the fed attitude.
+#if ENABLE_GAZEBO_BRIDGE
+    // See sitlGazeboAttitudeQuat() for the frame conversion. The Euler display
+    // and every rMat vector consumer (position estimator, mag fusion) then agree
+    // at any heading.
+    float att[4];
+    sitlGazeboAttitudeQuat(pkt->imu_orientation_quat, att);
+    const float attQw = att[0];
+    const float attQx = att[1];
+    const float attQy = att[2];
+    const float attQz = att[3];
+#else
+    // Legacy bridges send the body-to-world quaternion directly
+    const float attQw = pkt->imu_orientation_quat[0];
+    const float attQx = pkt->imu_orientation_quat[1];
+    const float attQy = pkt->imu_orientation_quat[2];
+    const float attQz = pkt->imu_orientation_quat[3];
+#endif
 
-    // temperature in 0.01 C = 25 deg
-    virtualBaroSet(pkt->pressure, 2500);
+#if defined(USE_VIRTUAL_MAG)
+    int16_t magSamples[3];
+    if (sitlMagSamples(pkt->magnetic_field_xyz, magSamples)) {
+        virtualMagSet(magSamples[0], magSamples[1], magSamples[2]);
+    } else {
+        // Synthetic earth field, NWU, 4096 counts: 60° inclination and 2° east
+        // declination so every body component is generically nonzero
+        // (compassEnabledAndCalibrated requires nonzero x, y and z). The 2°
+        // heading bias is negligible against scenario tolerances; the vertical
+        // component is ignored by imuCalcMagErr's horizontal projection.
+        static const float fieldN = 2046.8f;
+        static const float fieldW = -71.5f;
+        static const float fieldU = -3547.2f;
+        // v_body = R(q)^T * v_world
+        const float r00 = 1.0f - 2.0f * (attQy * attQy + attQz * attQz);
+        const float r01 = 2.0f * (attQx * attQy - attQw * attQz);
+        const float r02 = 2.0f * (attQx * attQz + attQw * attQy);
+        const float r10 = 2.0f * (attQx * attQy + attQw * attQz);
+        const float r11 = 1.0f - 2.0f * (attQx * attQx + attQz * attQz);
+        const float r12 = 2.0f * (attQy * attQz - attQw * attQx);
+        const float r20 = 2.0f * (attQx * attQz - attQw * attQy);
+        const float r21 = 2.0f * (attQy * attQz + attQw * attQx);
+        const float r22 = 1.0f - 2.0f * (attQx * attQx + attQy * attQy);
+        const float magX = r00 * fieldN + r10 * fieldW + r20 * fieldU;
+        const float magY = r01 * fieldN + r11 * fieldW + r21 * fieldU;
+        const float magZ = r02 * fieldN + r12 * fieldW + r22 * fieldU;
+        virtualMagSet(lrintf(magX), lrintf(magY), lrintf(magZ));
+    }
+#endif
+
 #if !defined(USE_IMU_CALC)
 #if defined(SET_IMU_FROM_EULER)
     // set from Euler
@@ -187,7 +506,7 @@ static void updateState(const fdm_packet* pkt)
     zf = atan2(t3, t4) * RAD2DEG;
     imuSetAttitudeRPY(xf, -yf, zf); // yes! pitch was inverted!!
 #else
-    imuSetAttitudeQuat(pkt->imu_orientation_quat[0], pkt->imu_orientation_quat[1], pkt->imu_orientation_quat[2], pkt->imu_orientation_quat[3]);
+    imuSetAttitudeQuat(attQw, attQx, attQy, attQz);
 #endif
 #endif
 
@@ -195,37 +514,110 @@ static void updateState(const fdm_packet* pkt)
     const double longitude = pkt->position_xyz[0];
     const double latitude = pkt->position_xyz[1];
     const double altitude = pkt->position_xyz[2];
+
+
+#if ENABLE_GAZEBO_BRIDGE
+    // Gazebo Harmonic's SphericalFromLocalPosition inverts horizontal position
+    // deltas: moving East in the ENU world frame produces DECREASING longitude,
+    // and moving North produces DECREASING latitude. Mirror the GPS position
+    // around the initial origin to correct this 180° horizontal inversion.
+    // Assumes the first FDM packet arrives while the vehicle is at its spawn
+    // position; attach the simulator before starting the world to guarantee
+    // this. A cleaner fix is to have the Gazebo plugin pass the world origin
+    // in fdm_packet — left as a follow-up.
+    static double originLat = 0, originLon = 0;
+    static bool gpsOriginSet = false;
+    if (!gpsOriginSet) {
+        originLat = latitude;
+        originLon = longitude;
+        gpsOriginSet = true;
+    }
+    const double correctedLat = 2.0 * originLat - latitude;
+    const double correctedLon = 2.0 * originLon - longitude;
+#else
+    const double correctedLat = latitude;
+    const double correctedLon = longitude;
+#endif
+
     const double speed = sqrt(sq(pkt->velocity_xyz[0]) + sq(pkt->velocity_xyz[1]));
     const double speed3D = sqrt(sq(pkt->velocity_xyz[0]) + sq(pkt->velocity_xyz[1]) + sq(pkt->velocity_xyz[2]));
+    // Plugin provides ENU velocity when spherical coords configured: [0]=East, [1]=North.
+    // Course = atan2(East, North) gives standard aviation bearing from North, clockwise.
     double course = atan2(pkt->velocity_xyz[0], pkt->velocity_xyz[1]) * RAD2DEG;
     if (course < 0.0) {
         course += 360.0;
     }
-    setVirtualGPS(latitude, longitude, altitude, speed, speed3D, course);
+    // velocity_xyz is ENU: NED velN = [1], velE = [0], velD = -[2]
+    // Out-of-range lat/lon is a test-harness sentinel for GPS loss: skip the
+    // update so the virtual GPS goes stale. Kept as a range check because
+    // -ffast-math folds isnan() to false. Real bridges send valid coordinates.
+    if (fabs(latitude) <= 90.0 && fabs(longitude) <= 180.0) {
+        setVirtualGPS(correctedLat, correctedLon, altitude, speed, speed3D, course,
+                      pkt->velocity_xyz[1], pkt->velocity_xyz[0], -pkt->velocity_xyz[2]);
+    }
+
+    if (gpxEnabled) {
+        static uint64_t lastGpxTimeUs = 0;
+        if (realtime_now - lastGpxTimeUs >= 1000000) {
+            lastGpxTimeUs = realtime_now;
+            gpxTrackWrite(correctedLat, correctedLon, altitude);
+        }
+    }
 #endif
 
-#if defined(SIMULATOR_IMU_SYNC)
+#if ENABLE_SIMULATOR_IMU_SYNC
     imuSetHasNewData(deltaSim*1e6);
     imuUpdateAttitude(micros());
 #endif
 
-    if (deltaSim < 0.02 && deltaSim > 0) { // simulator should run faster than 50Hz
-//        simRate = simRate * 0.5 + (1e6 * deltaSim / (realtime_now - last_realtime)) * 0.5;
-        struct timespec out_ts;
-        timeval_sub(&out_ts, &now_ts, &last_ts);
-        simRate = deltaSim / (out_ts.tv_sec + 1e-9*out_ts.tv_nsec);
+    const double deltaReal = (realtime_now - last_realtime) * 1e-6;
+    pthread_mutex_lock(&clockLock);
+    sitlClockAdvance();  // the time until now runs at the old rate
+    lastFdmRealUs = realtime_now;
+    const bool pauseChanged = sitlPauseUpdate(&simPause, deltaSim, deltaReal);
+    const bool paused = simPause.paused;
+    sitlRateEstimatorUpdate(&simRateEstimator, deltaSim, deltaReal, &simRate);
+    pthread_mutex_unlock(&clockLock);
+    if (pauseChanged) {
+        printPause(paused);
     }
-//    printf("simRate = %lf, millis64 = %lu, millis64_real = %lu, deltaSim = %lf\n", simRate, millis64(), millis64_real(), deltaSim*1e6);
 
     last_timestamp = pkt->timestamp;
-    last_realtime = micros64_real();
+    last_realtime = realtime_now;
 
-    last_ts.tv_sec = now_ts.tv_sec;
-    last_ts.tv_nsec = now_ts.tv_nsec;
+    // Periodic status (about 1 Hz)
+    static uint64_t lastDebugTimeUs = 0;
+    if (realtime_now - lastDebugTimeUs >= 1000000) {
+        lastDebugTimeUs = realtime_now;
 
-    pthread_mutex_unlock(&updateLock); // can send PWM output now
+        const armingDisableFlags_e flags = getArmingDisableFlags();
+        if (flags) {
+            printf("[SITL] t=%dms Arming disabled:", (int)millis());
+            for (unsigned i = 0; i < ARMING_DISABLE_FLAGS_COUNT; i++) {
+                const armingDisableFlags_e flag = (1 << i);
+                if (flags & flag) {
+                    printf(" %s", getArmingDisableFlagName(flag));
+                }
+            }
+            printf("\n");
+        }
 
-#if defined(SIMULATOR_GYROPID_SYNC)
+#if defined(USE_GPS)
+        printf("[SITL] t=%dms  spd=%.2fm/s  pos=(%d,%d)  alt=%.2fm  att=(%.1f,%.1f,%.1f)",
+            (int)millis(),
+            (double)gpsSol.groundSpeed * 0.01,
+            gpsSol.llh.lat, gpsSol.llh.lon,
+            (double)getAltitudeCm() * 0.01,
+            (double)attitude.values.roll * 0.1,
+            (double)attitude.values.pitch * 0.1,
+            (double)attitude.values.yaw * 0.1);
+        printf("\n");
+#endif
+    }
+
+    replyToFdm(paused);
+
+#if ENABLE_SIMULATOR_GYROPID_SYNC
     pthread_mutex_unlock(&mainLoopLock); // can run main loop
 #endif
 }
@@ -236,8 +628,17 @@ static void* udpThread(void* data)
     int n = 0;
 
     while (workerRunning) {
+        // Fields the packet leaves out keep these values
+        fdmPkt.battery_voltage = -1.0;
+        fdmPkt.battery_current = -1.0;
+        fdmPkt.pitot_pressure = 0.0;
+        memset(fdmPkt.magnetic_field_xyz, 0, sizeof(fdmPkt.magnetic_field_xyz));
         n = udpRecv(&stateLink, &fdmPkt, sizeof(fdm_packet), 100);
-        if (n == sizeof(fdm_packet)) {
+        if (n >= (int)FDM_PACKET_SIZE_BASIC && n % sizeof(double) == 0) {
+            // Part of the field vector: not simulated
+            if (n < (int)(offsetof(fdm_packet, magnetic_field_xyz) + sizeof(fdmPkt.magnetic_field_xyz))) {
+                memset(fdmPkt.magnetic_field_xyz, 0, sizeof(fdmPkt.magnetic_field_xyz));
+            }
             if (!fdm_received) {
                 printf("[SITL] new fdm %d t:%f from %s:%d\n", n, fdmPkt.timestamp, inet_ntoa(stateLink.recv.sin_addr), stateLink.recv.sin_port);
                 fdm_received = true;
@@ -250,16 +651,12 @@ static void* udpThread(void* data)
     return NULL;
 }
 
-static float readRCSITL(const rxRuntimeState_t *rxRuntimeState, uint8_t channel)
+static int16_t linkPercent(float percent)
 {
-    UNUSED(rxRuntimeState);
-    return rcPkt.channels[channel];
-}
-
-static uint8_t rxRCFrameStatus(rxRuntimeState_t *rxRuntimeState)
-{
-    UNUSED(rxRuntimeState);
-    return RX_FRAME_COMPLETE;
+    if (!sitlIsFinite((double)percent) || percent < 0.0f) {
+        return -1;
+    }
+    return percent > 100.0f ? 100 : (int16_t)lrintf(percent);
 }
 
 static void *udpRCThread(void *data)
@@ -268,20 +665,20 @@ static void *udpRCThread(void *data)
     int n = 0;
 
     while (workerRunning) {
+        // Fields the packet leaves out keep these values
+        rcPkt.rssi = -1.0f;
+        rcPkt.link_quality = -1.0f;
         n = udpRecv(&rcLink, &rcPkt, sizeof(rc_packet), 100);
-        if (n == sizeof(rc_packet)) {
+        if (n >= (int)RC_PACKET_SIZE_BASIC && n % sizeof(float) == 0) {
             if (!rc_received) {
                 printf("[SITL] new rc %d: t:%f AETR: %d %d %d %d AUX1-4: %d %d %d %d\n", n, rcPkt.timestamp,
                     rcPkt.channels[0], rcPkt.channels[1],rcPkt.channels[2],rcPkt.channels[3],
                     rcPkt.channels[4], rcPkt.channels[5],rcPkt.channels[6],rcPkt.channels[7]);
 
-                rxRuntimeState.channelCount = SIMULATOR_MAX_RC_CHANNELS;
-                rxRuntimeState.rcReadRawFn = readRCSITL;
-                rxRuntimeState.rcFrameStatusFn = rxRCFrameStatus;
-
-                rxRuntimeState.rxProvider = RX_PROVIDER_UDP;
                 rc_received = true;
             }
+            rxUpdateUdpLinkStatus(linkPercent(rcPkt.rssi), linkPercent(rcPkt.link_quality));
+            rxUpdateUdpChannels(rcPkt.channels, SIMULATOR_MAX_RC_CHANNELS);
         }
     }
 
@@ -295,10 +692,11 @@ static void* tcpThread(void* data)
 
     dyad_init();
     dyad_setTickInterval(0.2f);
-    dyad_setUpdateTimeout(0.01f);
+    // also the longest the UARTs' output waits to be sent
+    dyad_setUpdateTimeout(0.001f);
 
     while (workerRunning) {
-        dyad_update();
+        tcpDyadUpdate();
     }
 
     dyad_shutdown();
@@ -314,10 +712,13 @@ void systemInit(void)
     clock_gettime(CLOCK_MONOTONIC, &start_time);
     printf("[system]Init...\n");
 
+    // Close the GPX track file cleanly on exit
+    atexit(gpxTrackClose);
+
     SystemCoreClock = 500 * 1e6; // virtual 500MHz
 
-    if (pthread_mutex_init(&updateLock, NULL) != 0) {
-        printf("Create updateLock error!\n");
+    if (pthread_mutex_init(&outputLock, NULL) != 0) {
+        printf("Create outputLock error!\n");
         exit(1);
     }
 
@@ -416,28 +817,36 @@ uint64_t millis64_real(void)
     return 1.0e3*((ts.tv_sec + (ts.tv_nsec*1.0e-9)) - (start_time.tv_sec + (start_time.tv_nsec*1.0e-9)));
 }
 
+static sitlClock_t simClock;
+
+// The main loop and the FDM thread both use the clock: hold clockLock. Returns true when a paused simulator quit
+static bool sitlClockAdvance(void)
+{
+    const uint64_t resumeNs = (lastFdmRealUs + SITL_FDM_TIMEOUT_US) * 1000;
+    return sitlClockUpdate(&simClock, &simPause, &simRate, nanos64_real(), resumeNs);
+}
+
+static uint64_t sitlClockNs(void)
+{
+    pthread_mutex_lock(&clockLock);
+    const bool resumed = sitlClockAdvance();
+    const uint64_t ns = simClock.simNs;
+    pthread_mutex_unlock(&clockLock);
+    if (resumed) {
+        printPause(false);
+    }
+
+    return ns;
+}
+
 uint64_t micros64(void)
 {
-    static uint64_t last = 0;
-    static uint64_t out = 0;
-    uint64_t now = nanos64_real();
-
-    out += (now - last) * simRate;
-    last = now;
-
-    return out / 1000;
+    return sitlClockNs() / 1000;
 }
 
 uint64_t millis64(void)
 {
-    static uint64_t last = 0;
-    static uint64_t out = 0;
-    uint64_t now = nanos64_real();
-
-    out += (now - last) * simRate;
-    last = now;
-
-    return out / (1000 * 1000);
+    return sitlClockNs() / (1000 * 1000);
 }
 
 uint32_t micros(void)
@@ -477,10 +886,14 @@ uint32_t getCycleCounter(void)
 
 static void microsleep(uint32_t usec)
 {
+#ifdef _WIN32
+    sitlWinSleepUs(usec);
+#else
     struct timespec ts;
     ts.tv_sec = 0;
     ts.tv_nsec = usec*1000UL;
     while (nanosleep(&ts, &ts) == -1 && errno == EINTR) ;
+#endif
 }
 
 void delayMicroseconds(uint32_t us)
@@ -490,7 +903,11 @@ void delayMicroseconds(uint32_t us)
 
 void delayMicroseconds_real(uint32_t us)
 {
+#ifdef _WIN32
+    sitlWinLoopDelayUs(us);
+#else
     microsleep(us);
+#endif
 }
 
 void delay(uint32_t ms)
@@ -500,29 +917,6 @@ void delay(uint32_t ms)
     while ((millis64() - start) < ms) {
         microsleep(1000);
     }
-}
-
-// Subtract the ‘struct timespec’ values X and Y,  storing the result in RESULT.
-// Return 1 if the difference is negative, otherwise 0.
-// result = x - y
-// from: http://www.gnu.org/software/libc/manual/html_node/Elapsed-Time.html
-int timeval_sub(struct timespec *result, struct timespec *x, struct timespec *y)
-{
-    unsigned int s_carry = 0;
-    unsigned int ns_carry = 0;
-    // Perform the carry for the later subtraction by updating y.
-    if (x->tv_nsec < y->tv_nsec) {
-        int nsec = (y->tv_nsec - x->tv_nsec) / 1000000000 + 1;
-        ns_carry += 1000000000 * nsec;
-        s_carry += nsec;
-    }
-
-    // Compute the time remaining to wait. tv_usec is certainly positive.
-    result->tv_sec = x->tv_sec - y->tv_sec - s_carry;
-    result->tv_nsec = x->tv_nsec - y->tv_nsec + ns_carry;
-
-    // Return 1 if result is negative.
-    return x->tv_sec < y->tv_sec;
 }
 
 // PWM part
@@ -564,8 +958,6 @@ static void pwmDisableMotors(void)
 
 static void pwmWriteMotor(uint8_t index, float value)
 {
-    if (pthread_mutex_trylock(&updateLock) != 0) return;
-
     if (index < MAX_SUPPORTED_MOTORS) {
         motorsPwm[index] = value - idlePulse;
     }
@@ -573,8 +965,6 @@ static void pwmWriteMotor(uint8_t index, float value)
     if (index < pwmRawPkt.motorCount) {
         pwmRawPkt.pwm_output_raw[index] = value;
     }
-
-    pthread_mutex_unlock(&updateLock); // can send PWM output now
 }
 
 static void pwmWriteMotorInt(uint8_t index, uint16_t value)
@@ -587,6 +977,30 @@ static void pwmShutdownPulsesForAllMotors(void)
     // NOOP
 }
 
+static void sendMotorPackets(void)
+{
+    const uint64_t nowUs = micros64_real();
+    pthread_mutex_lock(&clockLock);
+    const bool noSimulator = !lastFdmRealUs || nowUs > lastFdmRealUs + SITL_FDM_TIMEOUT_US;
+    pthread_mutex_unlock(&clockLock);
+
+    pthread_mutex_lock(&outputLock);
+    pwmPktOut = pwmPkt;
+    pwmRawPktOut = pwmRawPkt;
+    if (fdmSinceReply) {
+        sendReply();
+    } else {
+        outputsWaiting = true;
+        // Without FDM packets, send the raw outputs at 20 Hz: RealFlightBridge waits for them before its first FDM packet
+        static uint64_t lastRawUs;
+        if (noSimulator && nowUs >= lastRawUs + SITL_RAW_OUTPUT_INTERVAL_US) {
+            udpSend(&pwmRawLink, &pwmRawPktOut, sizeof(servo_packet_raw));
+            lastRawUs = nowUs;
+        }
+    }
+    pthread_mutex_unlock(&outputLock);
+}
+
 static void pwmCompleteMotorUpdate(void)
 {
     // send to simulator
@@ -597,19 +1011,14 @@ static void pwmCompleteMotorUpdate(void)
         outScale = 500.0;
     }
 
-    pwmPkt.motor_speed[3] = motorsPwm[0] / outScale;
-    pwmPkt.motor_speed[0] = motorsPwm[1] / outScale;
-    pwmPkt.motor_speed[1] = motorsPwm[2] / outScale;
-    pwmPkt.motor_speed[2] = motorsPwm[3] / outScale;
+    for (int i = 0; i < 4; i++) {
+        pwmPkt.motor_speed[i] = motorsPwm[i] / outScale;
+    }
 
-    // get one "fdm_packet" can only send one "servo_packet"!!
-    if (pthread_mutex_trylock(&updateLock) != 0) return;
-    udpSend(&pwmLink, &pwmPkt, sizeof(servo_packet));
-//    printf("[pwm]%u:%u,%u,%u,%u\n", idlePulse, motorsPwm[0], motorsPwm[1], motorsPwm[2], motorsPwm[3]);
-    udpSend(&pwmRawLink, &pwmRawPkt, sizeof(servo_packet_raw));
+    sendMotorPackets();
 }
 
-void pwmWriteServo(uint8_t index, float value)
+void servoWrite(uint8_t index, float value)
 {
     servosPwm[index] = value;
     if (index + pwmRawPkt.motorCount < SIMULATOR_MAX_PWM_CHANNELS) {
@@ -645,7 +1054,7 @@ bool motorPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig,
 
     pwmMotorCount = device->count;
     device->vTable = &vTable;
-    
+
     printf("Initialized motor count %d\n", pwmMotorCount);
     pwmRawPkt.motorCount = pwmMotorCount;
 
@@ -658,12 +1067,95 @@ bool motorPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig,
     return true;
 }
 
-// ADC part
-uint16_t adcGetChannel(uint8_t channel)
+#ifdef USE_DSHOT
+static uint16_t dshotValues[MAX_SUPPORTED_MOTORS];
+static bool dshotReversed[MAX_SUPPORTED_MOTORS];
+
+static void dshotWriteMotorInt(uint8_t index, uint16_t value)
 {
-    UNUSED(channel);
-    return 0;
+    if (index >= pwmMotorCount || index >= MAX_SUPPORTED_MOTORS) {
+        return;
+    }
+
+    if (dshotCommandIsProcessing()) {
+        value = dshotCommandGetCurrent(index);
+    }
+    dshotValues[index] = value;
 }
+
+static void dshotWriteMotor(uint8_t index, float value)
+{
+    dshotWriteMotorInt(index, lrintf(value));
+}
+
+static bool dshotIsMotorIdle(unsigned index)
+{
+    return index >= MAX_SUPPORTED_MOTORS || dshotValues[index] == DSHOT_CMD_MOTOR_STOP;
+}
+
+static void dshotRequestTelemetry(unsigned index)
+{
+    UNUSED(index);
+}
+
+static void dshotCompleteMotorUpdate(void)
+{
+    // As the hardware DShot drivers: skip the update while a queued command waits for its output window
+    if (dshotCommandQueueEmpty() || dshotCommandOutputIsEnabled(dshotMotorCount)) {
+        const bool is3D = featureIsEnabled(FEATURE_3D);
+        for (unsigned i = 0; i < pwmMotorCount && i < MAX_SUPPORTED_MOTORS; i++) {
+            const float speed = sitlDshotMotorSpeed(dshotValues[i], is3D, &dshotReversed[i]);
+            if (i < ARRAYLEN(pwmPkt.motor_speed)) {
+                pwmPkt.motor_speed[i] = speed;
+            }
+            if (i < ARRAYLEN(pwmRawPkt.pwm_output_raw)) {
+                pwmRawPkt.pwm_output_raw[i] = dshotConvertToExternal(dshotValues[i]);
+            }
+        }
+    }
+
+    sendMotorPackets();
+}
+
+static const motorVTable_t dshotVTable = {
+    .postInit = motorPostInitNull,
+    .convertExternalToMotor = dshotConvertFromExternal,
+    .convertMotorToExternal = dshotConvertToExternal,
+    .enable = pwmEnableMotors,
+    .disable = pwmDisableMotors,
+    .isMotorEnabled = pwmIsMotorEnabled,
+    .decodeTelemetry = motorDecodeTelemetryNull,
+    .write = dshotWriteMotor,
+    .writeInt = dshotWriteMotorInt,
+    .updateComplete = dshotCompleteMotorUpdate,
+    .shutdown = pwmShutdownPulsesForAllMotors,
+    .requestTelemetry = dshotRequestTelemetry,
+    .isMotorIdle = dshotIsMotorIdle,
+    .getMotorIO = NULL,
+};
+
+bool dshotPwmDevInit(motorDevice_t *device, const motorDevConfig_t *motorConfig)
+{
+    UNUSED(motorConfig);
+
+    if (!device) {
+        return false;
+    }
+
+    pwmMotorCount = device->count;
+    dshotMotorCount = device->count;
+    device->vTable = &dshotVTable;
+
+    printf("Initialized DShot motor count %d\n", pwmMotorCount);
+    pwmRawPkt.motorCount = pwmMotorCount;
+
+    for (int motorIndex = 0; motorIndex < MAX_SUPPORTED_MOTORS && motorIndex < pwmMotorCount; motorIndex++) {
+        pwmMotors[motorIndex].enabled = true;
+    }
+
+    return true;
+}
+#endif
 
 // stack part
 char _estack;
@@ -680,7 +1172,7 @@ bool loadEEPROMFromFile(void)
     }
 
     // open or create
-    eepromFd = fopen(EEPROM_FILENAME, "r+");
+    eepromFd = fopen(EEPROM_FILENAME, "rb+");
     if (eepromFd != NULL) {
         // obtain file size:
         fseek(eepromFd, 0, SEEK_END);
@@ -689,14 +1181,15 @@ bool loadEEPROMFromFile(void)
 
         size_t n = fread(eepromData, 1, sizeof(eepromData), eepromFd);
         if (n == lSize) {
-            printf("[FLASH_Unlock] loaded '%s', size = %ld / %ld\n", EEPROM_FILENAME, lSize, sizeof(eepromData));
+            printf("[FLASH_Unlock] loaded '%s', size = %lu / %lu\n", EEPROM_FILENAME,
+                   (unsigned long)lSize, (unsigned long)sizeof(eepromData));
         } else {
             fprintf(stderr, "[FLASH_Unlock] failed to load '%s'\n", EEPROM_FILENAME);
             return false;
         }
     } else {
-        printf("[FLASH_Unlock] created '%s', size = %ld\n", EEPROM_FILENAME, sizeof(eepromData));
-        if ((eepromFd = fopen(EEPROM_FILENAME, "w+")) == NULL) {
+        printf("[FLASH_Unlock] created '%s', size = %lu\n", EEPROM_FILENAME, (unsigned long)sizeof(eepromData));
+        if ((eepromFd = fopen(EEPROM_FILENAME, "wb+")) == NULL) {
             fprintf(stderr, "[FLASH_Unlock] failed to create '%s'\n", EEPROM_FILENAME);
             return false;
         }
@@ -714,18 +1207,25 @@ void configUnlock(void)
     loadEEPROMFromFile();
 }
 
-void configLock(void)
+configStreamerResult_e configLock(void)
 {
-    // flush & close
-    if (eepromFd != NULL) {
-        fseek(eepromFd, 0, SEEK_SET);
-        fwrite(eepromData, 1, sizeof(eepromData), eepromFd);
-        fclose(eepromFd);
-        eepromFd = NULL;
-        printf("[FLASH_Lock] saved '%s'\n", EEPROM_FILENAME);
-    } else {
+    if (eepromFd == NULL) {
         fprintf(stderr, "[FLASH_Lock] eeprom is not unlocked\n");
+        return CONFIG_RESULT_FAILURE;
     }
+
+    const bool writeOk = fseek(eepromFd, 0, SEEK_SET) == 0 &&
+        fwrite(eepromData, 1, sizeof(eepromData), eepromFd) == sizeof(eepromData);
+    const int closeResult = fclose(eepromFd);
+    eepromFd = NULL;
+
+    if (!writeOk || closeResult != 0) {
+        fprintf(stderr, "[FLASH_Lock] failed to save '%s'\n", EEPROM_FILENAME);
+        return CONFIG_RESULT_FAILURE;
+    }
+
+    printf("[FLASH_Lock] saved '%s'\n", EEPROM_FILENAME);
+    return CONFIG_RESULT_SUCCESS;
 }
 
 configStreamerResult_e configWriteWord(uintptr_t address, config_streamer_buffer_type_t *buffer)
@@ -785,8 +1285,22 @@ IO_t IOGetByTag(ioTag_t tag)
     return NULL;
 }
 
-const mcuTypeInfo_t *getMcuTypeInfo(void)
+bool usbCableIsInserted(void)
 {
-    static const mcuTypeInfo_t info = { .id = MCU_TYPE_SIMULATOR, .name = "SIMULATOR" };
-    return &info;
+    return false;
+}
+
+bool usbCableIsActive(void)
+{
+    return false;
+}
+
+void EXTIInit(void)
+{
+    // NOOP
+}
+
+void uartPinConfigure(const serialPinConfig_t *pSerialPinConfig)
+{
+    UNUSED(pSerialPinConfig);
 }

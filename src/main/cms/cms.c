@@ -30,6 +30,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 #include <ctype.h>
 
 #include "platform.h"
@@ -144,7 +145,7 @@ bool cmsDisplayPortSelect(const displayPort_t *instance)
 
 // XXX LEFT_MENU_COLUMN and RIGHT_MENU_COLUMN must be adjusted
 // dynamically depending on size of the active output device,
-// or statically to accomodate sizes of all supported devices.
+// or statically to accommodate sizes of all supported devices.
 //
 // Device characteristics
 // OLED
@@ -463,7 +464,13 @@ static int cmsDrawMenuEntry(displayPort_t *pDisplay, const OSD_Entry *p, uint8_t
             bool drawText = false;
             OSD_TAB_t *ptr = p->data;
             const int labelLength = strlen(p->text) + 1; // account for the space between label and display data
+            // A lookup table may have gaps: a debug mode without an entry in
+            // debugModeNames[] leaves a NULL, which is still reachable here
+            // because the table is exposed over its whole index range.
             char *str = (char *)ptr->names[*ptr->val];   // lookup table display text
+            if (!str) {
+                str = "";
+            }
             const int displayLength = strlen(str);
 
             // Calculate the available space to display the lookup table entry based on the
@@ -658,9 +665,6 @@ STATIC_UNIT_TESTED const void *cmsMenuBack(displayPort_t *pDisplay)
 // Check if overridden by slider
 static bool rowSliderOverride(const uint16_t flags)
 {
-#ifdef UNIT_TEST
-    UNUSED(flags);
-#else
     pidSimplifiedTuningMode_e simplified_pids_mode = currentPidProfile->simplified_pids_mode;
 
     bool slider_flags_mode_rpy = (simplified_pids_mode == PID_SIMPLIFIED_TUNING_RPY);
@@ -675,7 +679,6 @@ static bool rowSliderOverride(const uint16_t flags)
         ((flags & SLIDER_DTERM) && simplified_dterm_filter)) {
         return true;
     }
-#endif
 
     return false;
 }
@@ -1040,9 +1043,10 @@ const void *cmsMenuExit(displayPort_t *pDisplay, const void *ptr)
 
 // Stick/key detection and key codes
 
-#define IS_HI(X)  (rcData[X] > 1750)
-#define IS_LO(X)  (rcData[X] < 1250)
-#define IS_MID(X) (rcData[X] > 1250 && rcData[X] < 1750)
+#define CMS_STICK_DEFLECTION 0.5f
+#define IS_HI(X)  (rcGetChannel(X) > CMS_STICK_DEFLECTION)
+#define IS_LO(X)  (rcGetChannel(X) < -CMS_STICK_DEFLECTION)
+#define IS_MID(X) (fabsf(rcGetChannel(X)) < CMS_STICK_DEFLECTION)
 
 #define BUTTON_TIME   250 // msec
 #define BUTTON_PAUSE  500 // msec

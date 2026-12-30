@@ -31,15 +31,16 @@
 #include "common/utils.h"
 
 #include "drivers/io.h"
-
-#include "pg/usb.h"
-
-#include "usb/usb_cdc.h"
-
 #include "drivers/time.h"
 #include "drivers/serial.h"
 #include "drivers/serial_usb_vcp.h"
+
 #include "platform/multicore.h"
+
+#include "usb/usb_cdc.h"
+
+// Give up waiting for the transmit path to drain after this long without progress.
+#define USB_TX_DRAIN_TIMEOUT_MS 50
 
 static vcpPort_t vcpPort = { 0 };
 
@@ -72,7 +73,13 @@ static void usbVcpSetBaudRateCb(serialPort_t *instance, void (*cb)(serialPort_t 
 static bool isUsbVcpTransmitBufferEmpty(const serialPort_t *instance)
 {
     UNUSED(instance);
-    return true;
+    static usbVcpTxDrain_t txDrain;
+
+    if (!(cdc_usb_connected() && cdc_usb_configured())) {
+        // Nothing will drain the FIFO; don't make callers wait on it.
+        return true;
+    }
+    return usbVcpTxDrained(&txDrain, cdc_usb_tx_bytes_pending(), USB_TX_DRAIN_TIMEOUT_MS);
 }
 
 static uint32_t usbVcpRxBytesAvailable(const serialPort_t *instance)
@@ -186,13 +193,14 @@ static const struct serialPortVTable usbVTable[] = {
     }
 };
 
+void usbVcpInit(void)
+{
+    // initialise the USB CDC interface using core 0
+    cdc_usb_init();
+}
+
 serialPort_t *usbVcpOpen(void)
 {
-    // initialise the USB CDC interface
-    // potentially this could be done in a multicore task
-    //multicoreExecuteBlocking(&cdc_usb_init);
-    cdc_usb_init();
-
     vcpPort_t *s = &vcpPort;
     s->port.vTable = usbVTable;
     return &s->port;
@@ -206,6 +214,12 @@ uint32_t usbVcpGetBaudRate(serialPort_t *instance)
 
 uint8_t usbVcpIsConnected(void)
 {
+    return cdc_usb_connected();
+}
+
+uint8_t usbVcpIsActive(void)
+{
+    // tud_cdc_connected() already requires mounted and not suspended, so it never latches
     return cdc_usb_connected();
 }
 

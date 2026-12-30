@@ -21,9 +21,9 @@
 #include <limits.h>
 #include <algorithm>
 
-extern "C" {
-    #include <platform.h>
+#include "platform.h"
 
+extern "C" {
     #include "build/build_config.h"
     #include "build/debug.h"
     #include "common/axis.h"
@@ -53,8 +53,8 @@ extern "C" {
 
 #include "unittest_macros.h"
 #include "gtest/gtest.h"
-extern gyroSensor_s * const gyroSensorPtr;
-extern gyroDev_t * const gyroDevPtr;
+static gyroSensor_t * const gyroSensorPtr = &gyro.gyroSensor[0];
+static gyroDev_t * const gyroDevPtr = &gyro.gyroSensor[0].gyroDev;
 
 
 TEST(SensorGyro, Detect)
@@ -88,6 +88,8 @@ TEST(SensorGyro, Calibrate)
     pgResetAll();
     gyroInit();
     gyroSetTargetLooptime(1);
+    // the virtual gyro skips calibration, so present it as a physical one
+    gyroDevPtr->gyroHardware = GYRO_DEFAULT;
     virtualGyroSet(gyroDevPtr, 5, 6, 7);
     const bool read = gyroDevPtr->readFn(gyroDevPtr);
     EXPECT_TRUE(read);
@@ -123,6 +125,7 @@ TEST(SensorGyro, Update)
     gyroConfigMutable()->gyro_soft_notch_hz_2 = 0;
     gyroInit();
     gyroSetTargetLooptime(1);
+    gyroDevPtr->gyroHardware = GYRO_DEFAULT;
     gyroDevPtr->readFn = virtualGyroRead;
     gyroStartCalibration(false);
     EXPECT_FALSE(gyroIsCalibrationComplete());
@@ -158,10 +161,12 @@ extern "C" {
 
 uint32_t micros(void) {return 0;}
 void beeper(beeperMode_e) {}
-uint8_t detectedSensors[] = { GYRO_NONE, ACC_NONE };
+uint8_t detectedSensors[SENSOR_INDEX_COUNT] = { GYRO_NONE, ACC_NONE };
+uint8_t detectedGyros[GYRO_COUNT] = { GYRO_NONE };
 timeDelta_t getGyroUpdateRate(void) {return gyro.targetLooptime;}
 void sensorsSet(uint32_t) {}
 void schedulerResetTaskStatistics(taskId_e) {}
+uint16_t getAverageSystemLoadPercent(void) {return 0;}
 int getArmingDisableFlags(void) {return 0;}
 void writeEEPROM(void) {}
 }

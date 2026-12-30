@@ -21,11 +21,7 @@
 #pragma once
 
 #ifndef TARGET_BOARD_IDENTIFIER
-#define TARGET_BOARD_IDENTIFIER "S411"
-#endif
-
-#ifndef USBD_PRODUCT_STRING
-#define USBD_PRODUCT_STRING     "Betaflight STM32F411"
+#define TARGET_BOARD_IDENTIFIER "F411"
 #endif
 
 #define USE_I2C_DEVICE_1
@@ -83,3 +79,9 @@
 #endif
 
 #define FLASH_PAGE_SIZE ((uint32_t)0x4000) // 16K sectors
+
+// Boards with an on-board SPI receiver exist for this MCU, so generic
+// (non-config) builds include the SPI RX drivers. Disable with ENABLE_RX_SPI=0.
+#if !defined(ENABLE_RX_SPI)
+#define ENABLE_RX_SPI 1
+#endif
